@@ -22,7 +22,7 @@
 <body>
 	<canvas id="fluid" aria-label="Interactive colorful fluid simulation"></canvas>
 	<div class="label"><strong>Fluid study</strong><span>REAL-TIME GPU SIMULATION</span></div>
-	<div class="hint">MOVE TO CREATE · CLICK TO SPLASH</div>
+	<div class="hint">DRAG TO CREATE · CLICK TO SPLASH</div>
 	<div class="error" id="error">This fluid study requires a browser with WebGL 2 and floating-point render targets.</div>
 	<script>
 	(() => {
@@ -82,6 +82,8 @@
 					force *= uStrength * w;
 					vec2 velocity = texture(uVelocity, vUv).xy + force * uDt;
 					velocity *= min(1.0, 2.5 / max(length(velocity), 0.0001));
+					if (vUv.x < uTexel.x || vUv.x > 1.0 - uTexel.x) velocity.x = 0.0;
+					if (vUv.y < uTexel.y || vUv.y > 1.0 - uTexel.y) velocity.y = 0.0;
 					outColor = vec4(velocity, 0.0, 1.0);
 				}
 			`,
@@ -118,17 +120,24 @@
 					float t = texture(uPressure, vUv + vec2(0.0, uTexel.y)).x;
 					vec2 velocity = texture(uVelocity, vUv).xy - 0.5 * vec2(r - l, t - b);
 					velocity *= min(1.0, 2.5 / max(length(velocity), 0.0001));
+					if (vUv.x < uTexel.x || vUv.x > 1.0 - uTexel.x) velocity.x = 0.0;
+					if (vUv.y < uTexel.y || vUv.y > 1.0 - uTexel.y) velocity.y = 0.0;
 					outColor = vec4(velocity, 0.0, 1.0);
 				}
 			`,
 			advect: `#version 300 es
 				precision highp float; in vec2 vUv; out vec4 outColor;
 				uniform sampler2D uVelocity; uniform sampler2D uSource;
-				uniform vec2 uTexel; uniform float uDt; uniform float uDissipation;
+				uniform vec2 uTexel; uniform float uDt; uniform float uDissipation; uniform int uIsVelocity;
 				void main() {
 					vec2 velocity = texture(uVelocity, vUv).xy;
 					vec2 back = clamp(vUv - uDt * velocity, uTexel * 0.5, vec2(1.0) - uTexel * 0.5);
-					outColor = texture(uSource, back) * uDissipation;
+					vec4 value = texture(uSource, back);
+					if (uIsVelocity == 1) {
+						if (vUv.x < uTexel.x || vUv.x > 1.0 - uTexel.x) value.x = 0.0;
+						if (vUv.y < uTexel.y || vUv.y > 1.0 - uTexel.y) value.y = 0.0;
+					}
+					outColor = value * uDissipation;
 				}
 			`,
 			bloom: `#version 300 es
@@ -166,11 +175,11 @@
 					float diffuse = 0.72 + 0.28 * max(dot(normal, light), 0.0);
 					float specular = pow(max(dot(reflect(-light, normal), vec3(0.0, 0.0, 1.0)), 0.0), 18.0) * 0.12;
 					vec3 bloom = texture(uBloom, vUv).rgb;
-					vec3 hdr = color * diffuse * 0.95 + specular * color * 0.35 + bloom * uGlow;
+					vec3 hdr = color * diffuse * 1.3 + specular * color * 0.65 + bloom * uGlow;
 					float gray = lum(hdr);
 					hdr = mix(vec3(gray), hdr, 1.3);
 					vec3 mapped = aces(hdr);
-					mapped = pow(mapped, vec3(1.02));
+					mapped = pow(mapped, vec3(0.92));
 					outColor = vec4(mapped, 1.0);
 				}
 			`
@@ -242,7 +251,7 @@
 
 		let velocity, pressure, dye, curlTarget, divergence, bloomTargets;
 		let simWidth = 0, simHeight = 0, dyeWidth = 0, dyeHeight = 0;
-		const settings = { pressureIterations: 28, vorticity: 14, dyeDissipation: 0.9965, velocityDissipation: 0.997, glow: 0.9 };
+		const settings = { pressureIterations: 28, vorticity: 7, dyeDissipation: 0.99, velocityDissipation: 0.985, glow: 1.05 };
 		function resetSimulation() {
 			if (velocity) [...velocity, ...pressure, ...dye, curlTarget, divergence, ...bloomTargets].forEach(disposeTarget);
 			const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
@@ -266,24 +275,34 @@
 
 		let readV = 0, readP = 0, readD = 0;
 		const pending = [];
-		const palette = [[1.2, 0.08, 0.42], [0.02, 0.52, 1.3], [1.1, 0.38, 0.03], [0.03, 0.9, 0.55], [0.48, 0.04, 1.1]];
-		let colorIndex = 0;
+		function hueToRgb(degrees) {
+			const hue = ((degrees % 360) + 360) % 360;
+			const sector = hue / 60;
+			const chroma = 1 - Math.abs(sector % 2 - 1);
+			const rgb = sector < 1 ? [1, chroma, 0]
+				: sector < 2 ? [chroma, 1, 0]
+				: sector < 3 ? [0, 1, chroma]
+				: sector < 4 ? [0, chroma, 1]
+				: sector < 5 ? [chroma, 0, 1]
+				: [1, 0, chroma];
+			return rgb.map(channel => channel * 1.35);
+		}
 		function queueSplat(x, y, dx, dy, color) {
-			pending.push({ x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)), dx, dy, color: color || palette[colorIndex % palette.length] });
+			pending.push({ x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)), dx, dy, color });
 			if (pending.length > 24) pending.shift();
 		}
-		let pointer = null, strokeColor = palette[0];
+		let pointer = null;
 		canvas.addEventListener('pointerdown', (event) => {
 			canvas.setPointerCapture?.(event.pointerId);
 			const rect = canvas.getBoundingClientRect();
 			const x = (event.clientX - rect.left) / rect.width;
 			const y = 1 - (event.clientY - rect.top) / rect.height;
-			pointer = { x: event.clientX, y: event.clientY, time: performance.now() };
-			strokeColor = palette[colorIndex++ % palette.length];
-			queueSplat(x, y, 0, 0, strokeColor);
+			const now = performance.now();
+			pointer = { x: event.clientX, y: event.clientY, time: now };
+			queueSplat(x, y, 0, 0, hueToRgb(now * 0.075));
 		});
 		canvas.addEventListener('pointermove', (event) => {
-			if (!pointer && event.pointerType !== 'mouse') return;
+			if (!pointer) return;
 			const rect = canvas.getBoundingClientRect();
 			const x = (event.clientX - rect.left) / rect.width;
 			const y = 1 - (event.clientY - rect.top) / rect.height;
@@ -295,14 +314,14 @@
 				const speed = Math.hypot(dx, dy);
 				if (speed > 0.025) {
 					const impulse = Math.min(speed, 1.8) * 0.72;
-					queueSplat(x, y, dx / speed * impulse, dy / speed * impulse, strokeColor);
+					queueSplat(x, y, dx / speed * impulse, dy / speed * impulse, hueToRgb(now * 0.075));
 				}
 			}
 			pointer = { x: event.clientX, y: event.clientY, time: now };
 		}, { passive: true });
 		canvas.addEventListener('pointerup', () => { pointer = null; });
 		canvas.addEventListener('pointercancel', () => { pointer = null; });
-		canvas.addEventListener('pointerleave', (event) => { if (event.pointerType === 'mouse') pointer = null; });
+		canvas.addEventListener('lostpointercapture', () => { pointer = null; });
 
 		function splat(item) {
 			let p = programs.splat;
@@ -319,7 +338,7 @@
 			u1(p, 'uAspect', canvas.width / canvas.height); u1(p, 'uRadius', 0.0007);
 			gl.uniform1i(gl.getUniformLocation(p, 'uIsColor'), 1); draw(p, out); readD = 1 - readD;
 		}
-		function simulate(dt) {
+		function simulate(dt, elapsed) {
 			const aspect = canvas.width / canvas.height;
 			while (pending.length) splat(pending.shift());
 
@@ -349,11 +368,13 @@
 
 			p = programs.advect;
 			gl.useProgram(p); bindTexture(p, 'uVelocity', velocity[readV].texture, 0); bindTexture(p, 'uSource', velocity[readV].texture, 1);
-			u2(p, 'uTexel', 1 / simWidth, 1 / simHeight); u1(p, 'uDt', dt); u1(p, 'uDissipation', Math.pow(settings.velocityDissipation, dt * 60));
+			u2(p, 'uTexel', 1 / simWidth, 1 / simHeight); u1(p, 'uDt', dt); u1(p, 'uDissipation', Math.pow(settings.velocityDissipation, elapsed * 60));
+			gl.uniform1i(gl.getUniformLocation(p, 'uIsVelocity'), 1);
 			draw(p, velocity[1 - readV]); readV = 1 - readV;
 
 			gl.useProgram(p); bindTexture(p, 'uVelocity', velocity[readV].texture, 0); bindTexture(p, 'uSource', dye[readD].texture, 1);
-			u2(p, 'uTexel', 1 / dyeWidth, 1 / dyeHeight); u1(p, 'uDt', dt); u1(p, 'uDissipation', Math.pow(settings.dyeDissipation, dt * 60));
+			u2(p, 'uTexel', 1 / dyeWidth, 1 / dyeHeight); u1(p, 'uDt', dt); u1(p, 'uDissipation', Math.pow(settings.dyeDissipation, elapsed * 60));
+			gl.uniform1i(gl.getUniformLocation(p, 'uIsVelocity'), 0);
 			draw(p, dye[1 - readD]); readD = 1 - readD;
 
 			p = programs.bloom;
@@ -370,15 +391,14 @@
 			draw(p, null);
 		}
 		for (let i = 0; i < 9; i++) {
-			const color = palette[i % palette.length];
-			queueSplat(0.18 + Math.random() * 0.64, 0.18 + Math.random() * 0.64,
-				(Math.random() - 0.5) * 0.35, (Math.random() - 0.5) * 0.35, color);
+			const color = hueToRgb(i * 40);
+			queueSplat(0.18 + Math.random() * 0.64, 0.18 + Math.random() * 0.64, 0, 0, color);
 		}
 		let previous = performance.now();
 		function frame(now) {
-			const dt = Math.min((now - previous) / 1000, 1 / 30);
+			const elapsed = Math.max(0, (now - previous) / 1000);
 			previous = now;
-			simulate(Math.max(dt, 1 / 120));
+			simulate(Math.min(Math.max(elapsed, 1 / 120), 1 / 30), elapsed);
 			requestAnimationFrame(frame);
 		}
 		requestAnimationFrame(frame);
