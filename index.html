@@ -1,4 +1,5 @@
 <!doctype html>
+
 <html lang="en">
 <head>
 	<meta charset="utf-8">
@@ -7,7 +8,7 @@
 	<title>Fluid — WebGL</title>
 	<style>
 		* { box-sizing: border-box; }
-		html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: #05050b; }
+		html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: #080711; }
 		body { font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #e9e7f2; }
 		canvas { display: block; width: 100%; height: 100%; touch-action: none; }
 		.label { position: fixed; left: 25px; top: 23px; pointer-events: none; user-select: none; }
@@ -75,11 +76,10 @@
 					float r = abs(texture(uCurl, vUv + vec2(uTexel.x, 0.0)).x);
 					float b = abs(texture(uCurl, vUv - vec2(0.0, uTexel.y)).x);
 					float t = abs(texture(uCurl, vUv + vec2(0.0, uTexel.y)).x);
-					vec2 force = 0.5 * vec2(r - l, t - b);
-					force /= length(force) + 0.0001;
+					vec2 gradient = 0.5 * vec2(r - l, t - b);
+					vec2 force = vec2(gradient.y, -gradient.x) / (length(gradient) + 0.0001);
 					float w = texture(uCurl, vUv).x;
 					force *= uStrength * w;
-					force.y *= -1.0;
 					vec2 velocity = texture(uVelocity, vUv).xy + force * uDt;
 					outColor = vec4(velocity, 0.0, 1.0);
 				}
@@ -164,7 +164,9 @@
 					float diffuse = 0.72 + 0.28 * max(dot(normal, light), 0.0);
 					float specular = pow(max(dot(reflect(-light, normal), vec3(0.0, 0.0, 1.0)), 0.0), 18.0) * 0.12;
 					vec3 bloom = texture(uBloom, vUv).rgb;
-					vec3 hdr = color * diffuse + specular * color + bloom * uGlow;
+					vec3 hdr = color * diffuse * 1.2 + specular * color + bloom * uGlow;
+					float gray = lum(hdr);
+					hdr = mix(vec3(gray), hdr, 1.2);
 					vec3 mapped = aces(hdr);
 					mapped = pow(mapped, vec3(0.92));
 					outColor = vec4(mapped, 1.0);
@@ -238,7 +240,7 @@
 
 		let velocity, pressure, dye, curlTarget, divergence, bloomTargets;
 		let simWidth = 0, simHeight = 0, dyeWidth = 0, dyeHeight = 0;
-		const settings = { pressureIterations: 24, vorticity: 26, dyeDissipation: 0.986, velocityDissipation: 0.992, glow: 0.85 };
+		const settings = { pressureIterations: 28, vorticity: 22, dyeDissipation: 0.9992, velocityDissipation: 0.9985, glow: 1.25 };
 		function resetSimulation() {
 			if (velocity) [...velocity, ...pressure, ...dye, curlTarget, divergence, ...bloomTargets].forEach(disposeTarget);
 			const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
@@ -262,21 +264,21 @@
 
 		let readV = 0, readP = 0, readD = 0;
 		const pending = [];
-		const palette = [[1.8, 0.18, 0.7], [0.18, 0.85, 2.0], [1.35, 0.72, 0.12], [0.35, 1.7, 1.15], [1.35, 0.3, 1.8]];
+		const palette = [[2.6, 0.16, 1.5], [0.12, 1.25, 2.8], [2.4, 0.65, 0.12], [0.3, 2.1, 2.0], [2.1, 0.3, 2.8]];
 		let colorIndex = 0;
 		function queueSplat(x, y, dx, dy, color) {
-			pending.push({ x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)), dx, dy, color: color || palette[colorIndex++ % palette.length] });
+			pending.push({ x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)), dx, dy, color: color || palette[colorIndex % palette.length] });
 			if (pending.length > 24) pending.shift();
 		}
-		let pointer = null;
+		let pointer = null, strokeColor = palette[0];
 		canvas.addEventListener('pointerdown', (event) => {
 			canvas.setPointerCapture?.(event.pointerId);
 			const rect = canvas.getBoundingClientRect();
 			const x = (event.clientX - rect.left) / rect.width;
 			const y = 1 - (event.clientY - rect.top) / rect.height;
 			pointer = { x: event.clientX, y: event.clientY, time: performance.now() };
-			const color = palette[colorIndex++ % palette.length];
-			queueSplat(x, y, (Math.random() - 0.5) * 1.2, (Math.random() - 0.5) * 1.2, color);
+			strokeColor = palette[colorIndex++ % palette.length];
+			queueSplat(x, y, 0, 0, strokeColor);
 		});
 		canvas.addEventListener('pointermove', (event) => {
 			if (!pointer && event.pointerType !== 'mouse') return;
@@ -285,10 +287,14 @@
 			const y = 1 - (event.clientY - rect.top) / rect.height;
 			const now = performance.now();
 			if (pointer) {
-				const dt = Math.max(8, now - pointer.time);
-				const dx = (event.clientX - pointer.x) / rect.width * (16 / dt);
-				const dy = (pointer.y - event.clientY) / rect.height * (16 / dt);
-				if (Math.abs(dx) + Math.abs(dy) > 0.001) queueSplat(x, y, dx * 1.7, dy * 1.7);
+				const dt = Math.max(8, now - pointer.time) / 1000;
+				const dx = (event.clientX - pointer.x) / rect.width / dt;
+				const dy = (pointer.y - event.clientY) / rect.height / dt;
+				const speed = Math.hypot(dx, dy);
+				if (speed > 0.025) {
+					const impulse = Math.min(speed, 1.8) * 0.72;
+					queueSplat(x, y, dx / speed * impulse, dy / speed * impulse, strokeColor);
+				}
 			}
 			pointer = { x: event.clientX, y: event.clientY, time: now };
 		}, { passive: true });
@@ -302,13 +308,13 @@
 			gl.useProgram(p); bindTexture(p, 'uTarget', velocity[readV].texture, 0);
 			u2(p, 'uPoint', item.x, item.y); u2(p, 'uValue', item.dx, item.dy);
 			gl.uniform3f(gl.getUniformLocation(p, 'uColor'), item.color[0], item.color[1], item.color[2]);
-			u1(p, 'uAspect', canvas.width / canvas.height); u1(p, 'uRadius', 0.00042);
+			u1(p, 'uAspect', canvas.width / canvas.height); u1(p, 'uRadius', 0.0007);
 			gl.uniform1i(gl.getUniformLocation(p, 'uIsColor'), 0); draw(p, out); readV = 1 - readV;
 			out = dye[1 - readD];
 			gl.useProgram(p); bindTexture(p, 'uTarget', dye[readD].texture, 0);
 			u2(p, 'uPoint', item.x, item.y); u2(p, 'uValue', item.dx, item.dy);
 			gl.uniform3f(gl.getUniformLocation(p, 'uColor'), item.color[0], item.color[1], item.color[2]);
-			u1(p, 'uAspect', canvas.width / canvas.height); u1(p, 'uRadius', 0.00042);
+			u1(p, 'uAspect', canvas.width / canvas.height); u1(p, 'uRadius', 0.0007);
 			gl.uniform1i(gl.getUniformLocation(p, 'uIsColor'), 1); draw(p, out); readD = 1 - readD;
 		}
 		function simulate(dt) {
@@ -341,16 +347,16 @@
 
 			p = programs.advect;
 			gl.useProgram(p); bindTexture(p, 'uVelocity', velocity[readV].texture, 0); bindTexture(p, 'uSource', velocity[readV].texture, 1);
-			u2(p, 'uTexel', 1 / simWidth, 1 / simHeight); u1(p, 'uDt', dt); u1(p, 'uDissipation', settings.velocityDissipation);
+			u2(p, 'uTexel', 1 / simWidth, 1 / simHeight); u1(p, 'uDt', dt); u1(p, 'uDissipation', Math.pow(settings.velocityDissipation, dt * 60));
 			draw(p, velocity[1 - readV]); readV = 1 - readV;
 
 			gl.useProgram(p); bindTexture(p, 'uVelocity', velocity[readV].texture, 0); bindTexture(p, 'uSource', dye[readD].texture, 1);
-			u2(p, 'uTexel', 1 / dyeWidth, 1 / dyeHeight); u1(p, 'uDt', dt); u1(p, 'uDissipation', settings.dyeDissipation);
+			u2(p, 'uTexel', 1 / dyeWidth, 1 / dyeHeight); u1(p, 'uDt', dt); u1(p, 'uDissipation', Math.pow(settings.dyeDissipation, dt * 60));
 			draw(p, dye[1 - readD]); readD = 1 - readD;
 
 			p = programs.bloom;
 			gl.useProgram(p); bindTexture(p, 'uSource', dye[readD].texture, 0);
-			u2(p, 'uTexel', 1 / dyeWidth, 1 / dyeHeight); u1(p, 'uThreshold', 0.65);
+			u2(p, 'uTexel', 1 / dyeWidth, 1 / dyeHeight); u1(p, 'uThreshold', 0.38);
 			gl.uniform1i(gl.getUniformLocation(p, 'uExtract'), 1); draw(p, bloomTargets[0]);
 			gl.useProgram(p); bindTexture(p, 'uSource', bloomTargets[0].texture, 0);
 			u2(p, 'uTexel', 1 / bloomTargets[0].width, 1 / bloomTargets[0].height); u1(p, 'uThreshold', 0.0);
@@ -361,10 +367,10 @@
 			u2(p, 'uTexel', 1 / dyeWidth, 1 / dyeHeight); u1(p, 'uAspect', aspect); u1(p, 'uGlow', settings.glow);
 			draw(p, null);
 		}
-		for (let i = 0; i < 7; i++) {
+		for (let i = 0; i < 9; i++) {
 			const color = palette[i % palette.length];
 			queueSplat(0.18 + Math.random() * 0.64, 0.18 + Math.random() * 0.64,
-				(Math.random() - 0.5) * 0.6, (Math.random() - 0.5) * 0.6, color);
+				(Math.random() - 0.5) * 0.35, (Math.random() - 0.5) * 0.35, color);
 		}
 		let previous = performance.now();
 		function frame(now) {
